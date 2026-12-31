@@ -64,3 +64,10 @@ test("draft posts are excluded by the shared published-post predicate", () => {
   const posts = [{ title: "Published", draft: false }, { title: "Draft", draft: true }];
   assert.deepEqual(posts.filter(isPublishedPost).map(({ title }) => title), ["Published"]);
 });
+
+test("all localized feed route handlers are statically exported", () => {
+  for (const route of ["../app/(pt)/feed.xml/route.ts", "../app/(en)/en/feed.xml/route.ts", "../app/(es)/es/feed.xml/route.ts"]) {
+    const source = readFileSync(new URL(route, import.meta.url), "utf8");
+    assert.match(source, /export const dynamic = ["']force-static["']/);
+  }
+});
