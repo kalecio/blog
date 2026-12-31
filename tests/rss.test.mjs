@@ -3,41 +3,57 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 
-function loadTypeScript(path) {
+function loadTypeScript(path, requires = {}) {
   const source = readFileSync(new URL(path, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } });
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } });
+  const exports = {};
+  new Function("exports", "require", outputText)(exports, (id) => {
+    if (id in requires) return requires[id];
+    throw new Error(`Unexpected require: ${id}`);
+  });
+  return exports;
 }
 
-const { formatRssFeed } = await loadTypeScript("../lib/rss-format.ts");
-const { isPublishedPost } = await loadTypeScript("../lib/publishing.ts");
+const { formatRssFeed } = loadTypeScript("../lib/rss-format.ts");
+const { isPublishedPost } = loadTypeScript("../lib/publishing.ts");
+const i18n = {
+  feedPath: (locale) => `${locale === "pt" ? "" : `/${locale}`}/feed.xml`,
+  homePath: (locale) => `/${locale}`,
+  languageTags: { pt: "pt-BR", en: "en", es: "es" },
+  messages: Object.fromEntries(["pt", "en", "es"].map((locale) => [locale, { title: `${locale} title`, description: `${locale} description` }])),
+  postPath: (locale, slug) => `${locale === "pt" ? "" : `/${locale}`}/posts/${slug}`,
+};
+const { createRssFeed } = loadTypeScript("../lib/rss.ts", {
+  "./i18n": i18n,
+  "./posts": { getPosts: () => [] },
+  "./seo": { siteUrl: "https://blog.kalec.io" },
+  "./rss-format": { formatRssFeed },
+});
 
 function assertWellFormedXml(xml) {
   assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?><rss\b/);
   assert(!xml.replace(/&(?:amp|lt|gt|quot|apos);/g, "").includes("&"), "XML contains an unescaped ampersand");
   const stack = [];
-  for (const [, closing, name] of xml.matchAll(/<\/?([\w:.-]+)(?:\s[^<>]*?)?\s*\/?>/g).map((match) => [match[0], match[0].startsWith("</"), match[1]])) {
-    const selfClosing = /\/>$/.test(xml.match(new RegExp(`<\\/?${name}[^<>]*>`))[0]);
-    if (closing) assert.equal(stack.pop(), name, `Mismatched XML closing tag ${name}`);
-    else if (!selfClosing) stack.push(name);
+  for (const match of xml.matchAll(/<\/?([\w:.-]+)(?:\s[^<>]*?)?\s*\/?>/g)) {
+    const [, name] = match;
+    const token = match[0];
+    if (token.startsWith("</")) assert.equal(stack.pop(), name, `Mismatched XML closing tag ${name}`);
+    else if (!token.endsWith("/>")) stack.push(name);
   }
   assert.deepEqual(stack, [], "XML has unclosed tags");
 }
 
-test("RSS output is well formed and keeps absolute localized URLs with stable item IDs", () => {
-  const locales = [
-    { language: "pt-BR", homeUrl: "https://blog.kalec.io/pt", feedUrl: "https://blog.kalec.io/feed.xml", postUrl: "https://blog.kalec.io/posts/example" },
-    { language: "en", homeUrl: "https://blog.kalec.io/en", feedUrl: "https://blog.kalec.io/en/feed.xml", postUrl: "https://blog.kalec.io/en/posts/example" },
-    { language: "es", homeUrl: "https://blog.kalec.io/es", feedUrl: "https://blog.kalec.io/es/feed.xml", postUrl: "https://blog.kalec.io/es/posts/example" },
-  ];
-  for (const locale of locales) {
-    const input = { title: "A <title>", description: "A & B", homeUrl: locale.homeUrl, feedUrl: locale.feedUrl, language: locale.language, items: [{ title: "Example", url: locale.postUrl, description: "Post <one>", date: "2026-01-02" }] };
-    const first = formatRssFeed(input);
-    assertWellFormedXml(first);
-    assert.match(first, new RegExp(`<link>${locale.postUrl.replaceAll("/", "\\/")}<\\/link>`));
-    assert.match(first, new RegExp(`<guid isPermaLink="true">${locale.postUrl.replaceAll("/", "\\/")}<\\/guid>`));
-    assert.equal(formatRssFeed(input), first, "Item identifiers should remain stable between generations");
-    assert(first.includes(`<atom:link href="${locale.feedUrl}"`));
+test("each locale feed is valid RSS with absolute localized URLs and stable item IDs", () => {
+  for (const locale of ["pt", "en", "es"]) {
+    const post = { slug: "ideias-e-espaco", title: "Ideias & espaço <hoje>", description: 'Uma "descrição" & mais.', date: "2026-12-30" };
+    const feed = createRssFeed(locale, [post]);
+    const prefix = locale === "pt" ? "" : `/${locale}`;
+    const postUrl = `https://blog.kalec.io${prefix}/posts/${post.slug}`;
+    assertWellFormedXml(feed);
+    assert.match(feed, new RegExp(`<link>${postUrl.replaceAll("/", "\\/")}<\\/link>`));
+    assert.match(feed, new RegExp(`<guid isPermaLink="true">${postUrl.replaceAll("/", "\\/")}<\\/guid>`));
+    assert.match(feed, new RegExp(`<atom:link href="https://blog\\.kalec\\.io${prefix.replaceAll("/", "\\/")}\\/feed\\.xml"`));
+    assert.equal(createRssFeed(locale, [post]), feed, "Item identifiers should remain stable between generations");
   }
 });
 
@@ -45,7 +61,13 @@ test("draft posts are excluded by the shared published-post predicate", () => {
   assert.equal(isPublishedPost({ draft: true }), false);
   assert.equal(isPublishedPost({ draft: false }), true);
   assert.equal(isPublishedPost({}), true);
-  const drafts = [{ title: "Published", draft: false }, { title: "Draft", draft: true }];
-  const feedTitles = drafts.filter(isPublishedPost).map(({ title }) => title);
-  assert.deepEqual(feedTitles, ["Published"]);
+  const posts = [{ title: "Published", draft: false }, { title: "Draft", draft: true }];
+  assert.deepEqual(posts.filter(isPublishedPost).map(({ title }) => title), ["Published"]);
+});
+
+test("all localized feed route handlers are statically exported", () => {
+  for (const route of ["../app/(pt)/feed.xml/route.ts", "../app/(en)/en/feed.xml/route.ts", "../app/(es)/es/feed.xml/route.ts"]) {
+    const source = readFileSync(new URL(route, import.meta.url), "utf8");
+    assert.match(source, /export const dynamic = ["']force-static["']/);
+  }
 });
